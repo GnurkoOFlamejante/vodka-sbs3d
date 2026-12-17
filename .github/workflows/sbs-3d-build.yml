@@ -1,0 +1,138 @@
+# Test build of VODKA with the SBS 3D patch: vodka.exe and vodka-launcher.exe
+# with one build ID, plus the compiled shader-replace pack, as a downloadable
+# artifact. Same compiler settings as scripts/build-release.ps1 (fat LTO, one
+# codegen unit, x86-64-v3), without the installer, signing or release checks.
+#
+# Source: a `*-src.zip` at the top of this repository (uploaded through the
+# GitHub website) if there is one, else the repository itself (a fork with
+# the patch applied).
+#
+# Runs when the zip, this file or the code changes, or from the Actions tab
+# (Run workflow).
+name: SBS 3D test build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*-src.zip'
+      - '.github/workflows/sbs-3d-build.yml'
+      - 'apps/**'
+      - 'crates/**'
+      - 'launcher/**'
+      - 'shaders/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbs-3d-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find the VODKA source
+        run: |
+          $zip = Get-ChildItem -Path . -Filter '*-src.zip' -File | Select-Object -First 1
+          if ($zip) {
+            Write-Host "Unpacking $($zip.Name)"
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip.FullName, (Join-Path (Get-Location) 'unpacked'))
+            $root = (Get-ChildItem unpacked -Directory | Select-Object -First 1).FullName
+          } else {
+            $root = (Get-Location).Path
+          }
+          if (-not $root -or -not (Test-Path (Join-Path $root 'Cargo.toml'))) {
+            throw 'No VODKA source here: upload vodka-0.7.7-sbs3d-src.zip to the top of the repository.'
+          }
+          Write-Host "Source: $root"
+          $id = "$($env:GITHUB_SHA.Substring(0, 12))-$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))"
+          Write-Host "Build ID $id"
+          # UTF-8 without a byte order mark (Windows PowerShell's Out-File writes one).
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "SRC=$root`nVODKA_BUILD_ID=$id`n")
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+          key: sbs-3d-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/rust-toolchain.toml') }}
+          restore-keys: sbs-3d-${{ runner.os }}-
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        working-directory: ${{ env.SRC }}
+        run: |
+          $ErrorActionPreference = 'Continue'  # native tools report progress on stderr; exit codes decide
+          # rustup 1.28+ installs the file's toolchain with no arguments; older ones on `show`.
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { rustup show }
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build vodka.exe
+        working-directory: ${{ env.SRC }}
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'  # native tools report progress on stderr; exit codes decide
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build the launcher UI
+        working-directory: ${{ env.SRC }}\launcher
+        env:
+          COREPACK_ENABLE_AUTO_PIN: '0'
+        run: |
+          $ErrorActionPreference = 'Continue'  # native tools report progress on stderr; exit codes decide
+          npm install --global pnpm@11.21.0
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build vodka-launcher.exe
+        working-directory: ${{ env.SRC }}\launcher\src-tauri
+        run: |
+          $ErrorActionPreference = 'Continue'  # native tools report progress on stderr; exit codes decide
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect the files
+        run: |
+          $src = $env:SRC
+          $out = New-Item -ItemType Directory -Force -Path package
+          Copy-Item (Join-Path $src 'target\x86_64-pc-windows-msvc\release\vodka.exe') $out
+          # The launcher crate builds as larp-launcher.exe; releases ship it renamed.
+          Copy-Item (Join-Path $src 'launcher\src-tauri\target\release\larp-launcher.exe') (Join-Path $out 'vodka-launcher.exe')
+          $shaders = Join-Path $src 'target\shader-replace'
+          if (Test-Path $shaders) {
+            Copy-Item -Recurse $shaders (Join-Path $out 'shader-replace')
+          }
+          $guide = Join-Path $src 'docs\stereo-3d.md'
+          if (Test-Path $guide) { Copy-Item $guide $out }
+          "Build $env:VODKA_BUILD_ID from $env:GITHUB_SHA" | Out-File (Join-Path $out 'BUILD.txt') -Encoding utf8
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-sbs3d-${{ env.VODKA_BUILD_ID }}
+          path: package
+          retention-days: 14
+
